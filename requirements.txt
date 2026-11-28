@@ -1,0 +1,39 @@
+# ==============================
+# RAG App with Mistral AI + ChromaDB
+# ==============================
+
+# --- Mistral AI ---
+mistralai>=1.0.0
+
+# --- LangChain (orchestration framework for RAG) ---
+langchain>=0.2.0
+langchain-community>=0.2.0
+langchain-mistralai>=0.1.0
+langchain-core>=0.2.0
+
+# --- Vector Database ---
+chromadb>=0.5.0
+
+# --- Embeddings / Tokenization helpers ---
+sentence-transformers>=2.7.0
+tiktoken>=0.7.0
+
+# --- Document Loaders (PDF, DOCX, TXT, etc.) ---
+pypdf>=4.2.0
+python-docx>=1.1.0
+unstructured>=0.14.0
+
+# --- Environment variable management ---
+python-dotenv>=1.0.1
+
+# --- Web API (agar app ko serve karna hai) ---
+fastapi>=0.111.0
+uvicorn>=0.30.0
+
+# --- Frontend/UI (optional, quick testing ke liye) ---
+streamlit>=1.35.0
+
+# --- Utility ---
+numpy>=1.26.0
+pandas>=2.2.0
+requests>=2.32.0
