@@ -9,6 +9,7 @@ langchain-community>=0.2.0
 langchain-core>=0.2.0
 langchain-text-splitters>=0.2.0
 langchain-huggingface
+langchain-google-genai
 
 # Vector Database
 chromadb>=0.5.0
