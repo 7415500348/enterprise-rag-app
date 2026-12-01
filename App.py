@@ -1,7 +1,16 @@
-
-import os
-import requests
 import streamlit as st
+import os
+import tempfile
+from dotenv import load_dotenv
+
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.vectorstores import Chroma
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.prompts import ChatPromptTemplate
+
+load_dotenv()
 
 st.set_page_config(
     page_title="RAG PDF Chat",
@@ -10,16 +19,63 @@ st.set_page_config(
 
 st.title("📄 Chat with your PDF")
 
-BACKEND_URL = os.getenv("BACKEND_URL", "").rstrip("/")
-
-if "document_ready" not in st.session_state:
-    st.session_state.document_ready = False
+# ---------- Session state ----------
+if "retriever" not in st.session_state:
+    st.session_state.retriever = None
 
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 
-# ---------- Sidebar: PDF upload ----------
+# ---------- Load models once ----------
+@st.cache_resource
+def load_embedding_model():
+    return HuggingFaceEmbeddings(
+        model_name="sentence-transformers/all-MiniLM-L6-v2"
+    )
 
+@st.cache_resource
+def load_llm():
+    api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY is missing.")
+
+    return ChatGoogleGenerativeAI(
+        model=os.getenv(
+            "GEMINI_MODEL",
+            "gemini-3.5-flash-lite"
+        ),
+        google_api_key=api_key,
+        temperature=0
+    )
+
+embedding_model = load_embedding_model()
+llm = load_llm()
+
+# ---------- Prompt ----------
+prompt = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            """You are a helpful AI assistant.
+Use ONLY the provided context to answer the question.
+If the answer is not present in the context,
+say: "I could not find the answer in the document."
+"""
+        ),
+        (
+            "human",
+            """Context:
+{context}
+
+Question:
+{question}
+"""
+        )
+    ]
+)
+
+# ---------- Sidebar: PDF upload ----------
 with st.sidebar:
     st.header("Upload PDF")
 
@@ -28,52 +84,81 @@ with st.sidebar:
         type="pdf"
     )
 
-    if st.button("Process PDF"):
-        if not BACKEND_URL:
-            st.error("BACKEND_URL is missing in Railway.")
-        elif uploaded_file is None:
-            st.warning("Please select a PDF first.")
-        else:
+    if uploaded_file is not None:
+        if st.button("Process PDF"):
+            tmp_path = None
+
             try:
-                with st.spinner("Uploading and processing PDF..."):
-                    response = requests.post(
-                        f"{BACKEND_URL}/upload",
-                        files={
-                            "file": (
-                                uploaded_file.name,
-                                uploaded_file.getvalue(),
-                                "application/pdf"
+                with st.spinner("Reading and indexing PDF..."):
+
+                    # Save uploaded PDF temporarily
+                    with tempfile.NamedTemporaryFile(
+                        delete=False,
+                        suffix=".pdf"
+                    ) as tmp_file:
+                        tmp_file.write(uploaded_file.getvalue())
+                        tmp_path = tmp_file.name
+
+                    # Load PDF
+                    loader = PyPDFLoader(tmp_path)
+                    docs = loader.load()
+
+                    if not docs:
+                        st.error("No readable content found in PDF.")
+                    else:
+                        # Split documents
+                        splitter = RecursiveCharacterTextSplitter(
+                            chunk_size=1000,
+                            chunk_overlap=200
+                        )
+
+                        chunks = splitter.split_documents(docs)
+
+                        if not chunks:
+                            st.error("No text chunks created.")
+                        else:
+                            # Create vector database
+                            vectorstore = Chroma.from_documents(
+                                documents=chunks,
+                                embedding=embedding_model,
+                                persist_directory="chroma_db"
                             )
-                        },
-                        timeout=300
-                    )
 
-                if response.status_code == 200:
-                    result = response.json()
+                            # Create retriever
+                            retriever = vectorstore.as_retriever(
+                                search_type="mmr",
+                                search_kwargs={
+                                    "k": 4,
+                                    "fetch_k": 10,
+                                    "lambda_mult": 0.5
+                                }
+                            )
 
-                    st.session_state.document_ready = True
-                    st.session_state.chat_history = []
+                            st.session_state.retriever = retriever
+                            st.session_state.chat_history = []
 
-                    st.success(
-                        f"PDF processed! "
-                        f"{result.get('chunks_created', 0)} chunks created."
-                    )
-                else:
-                    st.error(
-                        f"PDF processing failed: {response.text}"
-                    )
+                            st.success(
+                                f"PDF processed! {len(chunks)} chunks created."
+                            )
 
-            except requests.exceptions.RequestException as e:
-                st.error(f"Backend connection failed: {e}")
+            except Exception as e:
+                st.error(f"PDF processing failed: {e}")
+
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+
+    if st.session_state.retriever is not None:
+        st.info("✅ PDF is ready. Ask questions below.")
 
 # ---------- Main chat area ----------
+if st.session_state.retriever is None:
 
-if not st.session_state.document_ready:
     st.warning("👈 Please upload and process a PDF first.")
 
 else:
-    st.success("PDF is ready. Ask questions below.")
 
+    # Show previous chat messages
     for role, message in st.session_state.chat_history:
         with st.chat_message(role):
             st.markdown(message)
@@ -81,6 +166,8 @@ else:
     query = st.chat_input("Ask something about the PDF...")
 
     if query:
+
+        # Display user question
         st.session_state.chat_history.append(
             ("user", query)
         )
@@ -88,32 +175,59 @@ else:
         with st.chat_message("user"):
             st.write(query)
 
+        # Generate answer
         with st.chat_message("assistant"):
+
             with st.spinner("Searching PDF and generating answer..."):
+
                 try:
-                    response = requests.post(
-                        f"{BACKEND_URL}/ask",
-                        json={
-                            "question": query
-                        },
-                        timeout=180
+                    # Retrieve relevant document chunks
+                    docs = st.session_state.retriever.invoke(query)
+
+                    # Build context
+                    context = "\n\n".join(
+                        doc.page_content for doc in docs
                     )
 
-                    if response.status_code == 200:
-                        answer = response.json().get(
-                            "answer",
-                            "No answer returned by backend."
-                        )
+                    # Create final prompt
+                    final_prompt = prompt.invoke(
+                        {
+                            "context": context,
+                            "question": query
+                        }
+                    )
 
-                        st.markdown(answer)
+                    # Call LLM
+                    response = llm.invoke(final_prompt)
 
-                        st.session_state.chat_history.append(
-                            ("assistant", answer)
-                        )
+                    # Extract response text
+                    content = response.content
+
+                    if isinstance(content, list):
+                        answer_parts = []
+
+                        for item in content:
+                            if isinstance(item, dict):
+                                if item.get("type") == "text":
+                                    answer_parts.append(
+                                        item.get("text", "")
+                                    )
+
+                            elif isinstance(item, str):
+                                answer_parts.append(item)
+
+                        answer = "\n\n".join(answer_parts)
+
                     else:
-                        st.error(
-                            f"Question failed: {response.text}"
-                        )
+                        answer = str(content)
 
-                except requests.exceptions.RequestException as e:
-                    st.error(f"Backend connection failed: {e}")
+                    # Display answer
+                    st.markdown(answer)
+
+                    # Save assistant response
+                    st.session_state.chat_history.append(
+                        ("assistant", answer)
+                    )
+
+                except Exception as e:
+                    st.error(f"Answer generation failed: {e}")
